@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reconstrói o uso anterior à faixa a partir das conversas salvas.
 
-  python3 import.py 2026-12-01
+  python3 import.py 2026-12-01      (no Windows: py import.py 2026-12-01)
 
 Só lê ~/.claude/projects e o histórico de % do app; grava ~/.claude/uso-claude/AAAA-MM.import.jsonl,
 refeito do zero a cada vez. O que a faixa já mediu fica de fora.
@@ -9,7 +9,11 @@ refeito do zero a cada vez. O que a faixa já mediu fica de fora.
 import collections, datetime as dt, glob, json, os, re, sys
 
 HOME = os.path.expanduser('~')
-OUT = f'{HOME}/.claude/uso-claude'
+CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
+OUT = f'{CLAUDE}/uso-claude'
+# Onde o app guarda as % lidas: Mac, Windows e Windows pela loja. Sem o arquivo, importa sem elas.
+APP = [f'{HOME}/Library/Application Support/Claude', f"{os.environ.get('APPDATA', HOME)}/Claude",
+       *glob.glob(f"{os.environ.get('LOCALAPPDATA', HOME)}/Packages/Claude_*/LocalCache/Roaming/Claude")]
 WEEK = 7 * 86400
 GAP = 300  # pausa maior que isso é espera, não trabalho
 # US$/milhão: entrada, releitura do cache, saída (platform.claude.com/docs, 22/12/2026)
@@ -37,19 +41,20 @@ def human(d):
     return not (isinstance(c, list) and any(x.get('type') == 'tool_result' for x in c))
 
 def project(cwd):
+    cwd = (cwd or '').replace('\\', '/').rstrip('/')
     if not cwd or '/scratch-workspaces/' in cwd:
         return None
-    m = re.match(re.escape(HOME) + r'/Developer/([^/]+)', cwd)
-    return m.group(1) if m else os.path.basename(cwd.rstrip('/'))
+    m = re.match(re.escape(HOME.replace('\\', '/')) + r'/Developer/([^/]+)', cwd)
+    return m.group(1) if m else cwd.split('/')[-1]
 
 def load(since):
     replies, times, names, folders = {}, collections.defaultdict(dict), {}, {}
     running = set()  # resposta ainda em andamento: fica para a próxima importação
-    for f in glob.glob(f'{HOME}/.claude/projects/**/*.jsonl', recursive=True):
+    for f in glob.glob(f'{glob.escape(CLAUDE)}/projects/**/*.jsonl', recursive=True):
         if os.path.getmtime(f) < since:
             continue
         turn, prev, latest = None, None, None
-        for line in open(f, errors='replace'):
+        for line in open(f, encoding='utf-8', errors='replace'):
             try:
                 d = json.loads(line)
             except ValueError:
@@ -61,7 +66,7 @@ def load(since):
                 names.setdefault(s, d.get('aiTitle'))
             if d.get('type') not in ('user', 'assistant') or not d.get('timestamp'):
                 continue
-            t, side = ts(d['timestamp']), bool(d.get('isSidechain')) or '/subagents/' in f
+            t, side = ts(d['timestamp']), bool(d.get('isSidechain')) or '/subagents/' in f.replace('\\', '/')
             folders.setdefault(s, project(d.get('cwd')))
             if human(d) and not side:
                 turn = d['uuid']
@@ -82,19 +87,30 @@ def load(since):
     return replies, times, names, folders, running
 
 def measured():
-    """Os trechos de cada conversa que a faixa já mediu."""
-    spans = collections.defaultdict(list)
-    for f in glob.glob(f'{OUT}/????-??.jsonl'):
-        for line in open(f):
-            r = json.loads(line)
+    """Os trechos de cada conversa que a faixa já mediu, e o último reset semanal que o servidor informou."""
+    spans, last = collections.defaultdict(list), (0, None)
+    out = glob.escape(OUT)
+    # Um arquivo por mês (primeiras versões) e um por conversa.
+    for f in glob.glob(f'{out}/????-??.jsonl') + glob.glob(f'{out}/????-??/*.jsonl'):
+        for line in open(f, encoding='utf-8', errors='replace'):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
             spans[r['s']].append(((r['t'] - r['ms'] - r.get('q', 0)) / 1000, r['t'] / 1000))
-    return spans
+            if r.get('r7'):
+                last = max(last, (r['t'], r['r7']))
+    return spans, last[1] and round(ts(last[1]) / 60) * 60
 
-def readings(recs, since):
+def readings(recs, since, anchor):
     """As % lidas pelo app. Entre duas leituras distantes, a subida é repartida pelo custo de cada dia."""
-    path = f'{HOME}/Library/Application Support/Claude/plan-usage-history.json'
-    raw = sorted((x['t'] / 1000, x['u']['sd']) for x in json.load(open(path))['samples'] if 'sd' in x['u'])
-    anchor = dt.datetime(2026, 12, 22, 6).timestamp()  # reset confirmado no servidor
+    path = next((f'{a}/plan-usage-history.json' for a in APP if os.path.exists(f'{a}/plan-usage-history.json')), None)
+    if not path or not anchor:
+        print('sem as % da semana:', 'histórico do app não encontrado' if anchor else 'falta a faixa medir ao menos uma resposta (ela traz o dia do reset)')
+        return []
+    raw = sorted((x['t'] / 1000, x['u']['sd']) for x in json.load(open(path, encoding='utf-8'))['samples'] if 'sd' in x['u'])
+    if not raw:
+        return []
     reset = lambda t: anchor + ((t - anchor) // WEEK + 1) * WEEK
     # Semana sem leitura no último dia ficaria pela metade: melhor sem % do que com % errada.
     final = {}
@@ -120,9 +136,12 @@ def readings(recs, since):
             for t, p in out if t >= since]
 
 def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    sys.stdout.reconfigure(errors='replace')
     since = dt.datetime.fromisoformat(sys.argv[1]).timestamp()
     replies, times, names, folders, running = load(since)
-    spans, groups, unknown = measured(), {}, collections.Counter()
+    (spans, anchor), groups, unknown = measured(), {}, collections.Counter()
     for x in replies.values():
         if (x['s'], x['turn']) in running or any(start <= x['t'] <= end for start, end in spans.get(x['s'], ())):
             continue
@@ -155,14 +174,15 @@ def main():
         if names.get(s):
             r['n'] = names[s]
         recs.append(r)
-    recs += readings(recs, since)
+    recs += readings(recs, since, anchor)
     files = collections.defaultdict(list)
     for r in sorted(recs, key=lambda r: r['t']):
         files[dt.datetime.fromtimestamp(r['t'] / 1000).strftime('%Y-%m')].append(json.dumps(r, ensure_ascii=False, separators=(',', ':')))
     os.makedirs(OUT, exist_ok=True)
     for month, lines in files.items():
         tmp = f'{OUT}/{month}.import.tmp'
-        open(tmp, 'w').write('\n'.join(lines) + '\n')
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('\n'.join(lines) + '\n')
         os.replace(tmp, f'{OUT}/{month}.import.jsonl')
     print(len(recs), 'registros; modelos sem preço:', dict(unknown))
 

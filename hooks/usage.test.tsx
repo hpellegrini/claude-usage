@@ -42,19 +42,55 @@ test('formatos', () => {
   expect(tokens(164_200)).toBe('164.2k')
   expect(time(121_000)).toBe('2m')
 })
-test('grava uma resposta e desenha a faixa', async ($, on) => {
-  // Registro antigo, sem nome: a janela busca na conversa.
-  let file = `${JSON.stringify(rec(at(21, 9), { s: 's0', c: 0 }))}\n`
+type Home = { name: string; env: Record<string, string>; root: string; repo: string }
+const MAC: Home = { name: 'Mac', env: { HOME: '/h' }, root: '/h/.claude', repo: '/h/Developer/my-project' }
+// HOME do Git Bash junto com o USERPROFILE: vale o segundo.
+const WINDOWS: Home = { name: 'Windows', env: { HOME: '/c/Users/ana', USERPROFILE: 'C:\\Users\\ana' }, root: 'C:/Users/ana/.claude', repo: 'C:\\dev\\my-project' }
+
+for (const home of [MAC, WINDOWS]) for (const hasRename of [true, false])
+test(`grava uma resposta e desenha a faixa: ${home.name}${hasRename ? '' : ', Claude Code antigo'}`, async ($, on) => {
+  const title = '{"type":"ai-title","aiTitle":"Meu chat"}\n'
+  const disk = new Map<string, string>([
+    // Registro antigo, sem nome, no arquivo único das primeiras versões: a janela busca na conversa.
+    [`${home.root}/uso-claude/2026-12.jsonl`, `${JSON.stringify(rec(at(21, 9), { s: 's0', c: 0 }))}\n`],
+    [`${home.root}/projects/p1/s0.jsonl`, title],
+    [`${home.root}/projects/p2/s1.jsonl`, `${'x'.repeat(3_000_000)}\n${title}${'y'.repeat(1_500_000)}\n`],
+  ])
+  const mine = `${home.root}/uso-claude/2026-12/s1.jsonl`
+  // No Mac, o motor toma C:/ por pasta relativa e põe a pasta atual na frente; no Windows, não.
+  const real = (path: string) => path.replace(/^.*\/(?=C:\/)/, '')
+  const under = (dir: string) => [...disk.keys()].filter(k => k.startsWith(`${dir}/`))
   let cost = 2
   on('clock.now', () => ({ value: at(22, 13) }))
-  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/h' : undefined }) as never)
+  on('env.get', (_, e) => ({ value: home.env[e.name] }) as never)
   on('session.id', () => ({ value: 's1' }) as never)
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 320_000, window: 1_000_000, percent: 32, breakdown: { rawMaxTokens: 400_000 } }, cost: { usd: cost }, rateLimits: [{ kind: 'seven_day', percentUsed: 3, resetsAt: reset }] } }) as never)
-  on('process.run', (_, e) => { const cmd = JSON.stringify(e); if (cmd.includes('title')) return { value: { exitCode: 0, stdout: '{"type":"ai-title","aiTitle":"Meu chat"}\n', stderr: '' } } as never; file += (e as { init?: { stdin?: string }; stdin?: string }).init?.stdin ?? (e as { stdin?: string }).stdin ?? ''; return { value: { exitCode: 0, stdout: '', stderr: '' } } as never })
-  on('session.repo', () => ({ value: { root: '/h/Developer/my-project' } }) as never)
-  on('fs.exists', (_, e) => ({ value: /2026-12\.jsonl/.test(JSON.stringify(e)) }) as never)
-  on('fs.stat', () => ({ value: { size: file.length } }) as never)
-  on('fs.read', () => ({ value: file }) as never)
+  on('session.repo', () => ({ value: { root: home.repo } }) as never)
+  on('fs.exists', (_, e) => ({ value: disk.has(real(e.path)) || under(real(e.path)).length > 0 }) as never)
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: disk.get(real(e.path))!.length, mtimeMs: 1 } }) as never)
+  on('fs.list', (_, e) => {
+    const names = new Map<string, number | null>()
+    for (const k of under(real(e.path!))) {
+      const [first, ...rest] = k.slice(real(e.path!).length + 1).split('/')
+      names.set(first!, rest.length > 0 ? null : disk.get(k)!.length)
+    }
+    return { value: [...names].map(([name, size]) => ({ name, kind: size === null ? 'dir' : 'file', size: size ?? 0, mtimeMs: 1, isLink: false })) } as never
+  })
+  on('fs.read', (_, e) => {
+    const { offset = 0, length = 4 * 1024 * 1024 } = e as { offset?: number; length?: number }
+    return { value: disk.get(real(e.path))!.slice(offset, offset + length) } as never
+  })
+  on('fs.write', (_, e) => {
+    disk.set(real(e.path), (e as unknown as { data?: string; text?: string }).data ?? (e as unknown as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('fs.*' as never, ((_: never, e: { from?: string; to?: string }, next: (e: unknown) => unknown) => {
+    if (e.from === undefined || e.to === undefined) return next(e)
+    if (!hasRename) throw new Error('no rename')
+    disk.set(real(e.to), disk.get(real(e.from))!)
+    disk.delete(real(e.from))
+    return { value: undefined }
+  }) as never)
   on('store.set', () => ({ value: undefined }) as never)
   on('ui.status', () => ({ value: undefined }) as never)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -62,7 +98,14 @@ test('grava uma resposta e desenha a faixa', async ($, on) => {
   await $.turn.start({ turnId: 't', text: '' } as never)
   cost = 2.5
   await $.turn.complete({ turnId: 't', answer: '', durationMs: 120_000, isAborted: false, reason: 'completed', usage: { model: 'claude-opus-5-6', input_tokens: 2, output_tokens: 500, cache_read_input_tokens: 9000, cache_creation_input_tokens: 100 } } as never)
-  expect(JSON.parse(file.trim().split('\n').pop()!).c).toBe(0.5)
+  const saved = JSON.parse(disk.get(mine)!)
+  expect(saved.c).toBe(0.5)
+  expect(saved.d).toBe('my-project')
+  expect(saved.n).toBe('Meu chat')
+  // Duas respostas terminando juntas: nenhuma se perde.
+  const more = { turnId: 'u', answer: '', durationMs: 0, isAborted: false, reason: 'completed', agentId: 'sub' }
+  await Promise.all([$.turn.complete(more as never), $.turn.complete({ ...more, turnId: 'v' } as never)])
+  expect(disk.get(mine)!.trim().split('\n').length).toBe(3)
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ plugin: 'uso-claude', component: 'AbovePrompt', surface, props: { hasSurvey: false, bodyColumns: 120 } } as never)
     expect((await ui.find({ type: 'Text', text: /^\$0\.50$/ }))?.text).toBe('$0.50')

@@ -18,17 +18,41 @@ const TABS: [Period, string][] = [['chat', 'Chat'], ['day', 'Today'], ['week', '
 type Tone = 'error' | 'warning'
 const tone = (l: { percent: number | null } | null): Tone | undefined => (l === null || l.percent === null || l.percent < 70 ? undefined : l.percent >= 90 ? 'error' : 'warning')
 const CHUNK = 4 * 1024 * 1024
+const TAIL = 1024 * 1024
 
-const folder = async ($: EngineInterface) =>
-  `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${await $.env.get('HOME')}/.claude`}/uso-claude`
+// Mac e Windows. No Windows, HOME pode vir do Git Bash em outro formato: USERPROFILE vale antes.
+async function claudeDir($: EngineInterface): Promise<string> {
+  const own = await $.env.get('CLAUDE_CONFIG_DIR')
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  return (own ?? `${home}/.claude`).replace(/\\/g, '/')
+}
+const folder = async ($: EngineInterface) => `${await claudeDir($)}/uso-claude`
 
 // $.fs.read lê até 4 MiB por vez.
-async function readAll($: EngineInterface, file: string): Promise<string> {
-  if (!(await $.fs.exists(file))) return ''
-  const { size } = await $.fs.stat(file)
+async function readAll($: EngineInterface, file: string, size: number): Promise<string> {
   let text = ''
-  for (let offset = 0; offset < size; offset += CHUNK) text += await $.fs.read(file, { offset, length: CHUNK })
+  for (let offset = 0; offset < size; offset += CHUNK) text += await $.fs.read(file, { offset, length: Math.min(CHUNK, size - offset) })
   return text
+}
+
+// O que já foi lido de cada arquivo: a cada minuto, só relê os que mudaram.
+const cache = new Map<string, { stamp: string; recs: Rec[] }>()
+
+async function readFiles($: EngineInterface, dir: string, want: (name: string) => boolean): Promise<Rec[]> {
+  if (!(await $.fs.exists(dir))) return []
+  const files = (await $.fs.list(dir)).filter(f => f.kind === 'file' && want(f.name))
+  const lists = await Promise.all(
+    files.map(async f => {
+      const path = `${dir}/${f.name}`
+      const stamp = `${f.size} ${f.mtimeMs}`
+      const known = cache.get(path)
+      if (known?.stamp === stamp) return known.recs
+      const recs = parse(await readAll($, path, f.size))
+      cache.set(path, { stamp, recs })
+      return recs
+    }),
+  )
+  return lists.flat()
 }
 
 async function refresh($: EngineInterface) {
@@ -37,8 +61,15 @@ async function refresh($: EngineInterface) {
   // O mês anterior entra porque a semana pode começar nele.
   const d = new Date(now)
   const before = new Date(d.getFullYear(), d.getMonth(), 0).getTime()
-  const texts = await Promise.all([before, now].flatMap(t => ['.import.jsonl', '.jsonl'].map(end => readAll($, `${dir}/${monthKey(t)}${end}`))))
-  const recs = texts.flatMap(parse).sort((x, y) => x.t - y.t)
+  const months = [monthKey(before), monthKey(now)]
+  const lists = await Promise.all([
+    // Um arquivo por mês: o importado e o das primeiras versões.
+    readFiles($, dir, name => months.some(m => name === `${m}.import.jsonl` || name === `${m}.jsonl`)),
+    // Um arquivo por conversa.
+    ...months.map(m => readFiles($, `${dir}/${m}`, name => name.endsWith('.jsonl'))),
+  ])
+  // Cópias: o nome da conversa é anexado abaixo e não pode vazar para o que está guardado.
+  const recs = lists.flat().map(r => ({ ...r })).sort((x, y) => x.t - y.t)
   const session = await $.session.id()
   // A conversa aberta sempre relê o nome (pode ter sido renomeada); as outras, só se nenhum registro o trouxe.
   const last = new Map<string, Rec>()
@@ -59,40 +90,82 @@ async function refresh($: EngineInterface) {
 }
 
 async function project($: EngineInterface): Promise<string | undefined> {
-  const path = (await $.session.repo().catch(() => null))?.root ?? (await $.session.cwd())
+  const path = ((await $.session.repo().catch(() => null))?.root ?? (await $.session.cwd())).replace(/\\/g, '/')
   // Conversa sem pasta: o app cria uma temporária.
   if (path.includes('/scratch-workspaces/')) return undefined
   return path.replace(/\/+$/, '').split('/').pop()
 }
 
-// O nome da barra lateral, regravado sempre perto do fim do arquivo da conversa.
-async function chatName($: EngineInterface, session: string): Promise<string | undefined> {
-  const root = (await folder($)).replace(/\/uso-claude$/, '/projects')
-  const ran = await $.process.run(
-    ['/bin/sh', '-c', 'for f in "$1"/*/"$2".jsonl; do tail -c 2000000 "$f" | grep -E \'"type":"(custom|ai)-title"\'; done', 'sh', root, session],
-  )
-  let ai: string | undefined
-  let custom: string | undefined
-  for (const line of ran.stdout.split('\n')) {
+type Title = { path: string; read: number; custom?: string; ai?: string }
+const titles = new Map<string, Title>()
+
+function takeTitle(t: Title, text: string) {
+  for (const line of text.split('\n')) {
+    if (!line.includes('-title"')) continue
     try {
       const x = JSON.parse(line)
-      if (x.type === 'custom-title') custom = x.customTitle
-      if (x.type === 'ai-title') ai = x.aiTitle
+      if (x.type === 'custom-title') t.custom = x.customTitle
+      if (x.type === 'ai-title') t.ai = x.aiTitle
     } catch {
-      // linha cortada pelo tail
+      // linha cortada no começo ou no fim do trecho
     }
   }
-  return custom || ai || undefined
 }
 
-async function append($: EngineInterface, rec: Rec) {
-  const dir = await folder($)
-  // Uma linha por escrita, com >>: conversas em paralelo não se sobrescrevem.
-  const ran = await $.process.run(
-    ['/bin/sh', '-c', 'mkdir -p "$1" && cat >> "$2"', 'sh', dir, `${dir}/${monthKey(rec.t)}.jsonl`],
-    { stdin: `${JSON.stringify(rec)}\n` },
-  )
-  if (ran.exitCode !== 0) throw new Error(ran.stderr)
+// O nome da barra lateral, guardado no arquivo da conversa. Na primeira vez procura do fim
+// para o começo; depois, só no que foi acrescentado.
+async function chatName($: EngineInterface, session: string): Promise<string | undefined> {
+  let t = titles.get(session)
+  if (t === undefined) {
+    const root = `${await claudeDir($)}/projects`
+    for (const d of await $.fs.list(root)) {
+      const path = `${root}/${d.name}/${session}.jsonl`
+      if (d.kind === 'dir' && (await $.fs.exists(path))) {
+        t = { path, read: -1 }
+        break
+      }
+    }
+    if (t === undefined) return undefined
+    titles.set(session, t)
+  }
+  const { size } = await $.fs.stat(t.path)
+  if (t.read < 0) {
+    for (let end = size, tries = 0; end > 0 && tries < 16 && !t.custom && !t.ai; tries++) {
+      const from = Math.max(0, end - TAIL)
+      // Um pouco além do trecho, para não perder a linha partida entre dois.
+      takeTitle(t, await $.fs.read(t.path, { offset: from, length: Math.min(size - from, TAIL + 4096) }))
+      end = from
+    }
+  } else if (size > t.read) {
+    const from = Math.max(0, t.read - 4096, size - CHUNK)
+    takeTitle(t, await $.fs.read(t.path, { offset: from, length: size - from }))
+  }
+  t.read = size
+  return t.custom || t.ai || undefined
+}
+
+// Uma gravação por vez nesta conversa: a resposta e seus subagentes podem terminar juntos.
+let writing: Promise<unknown> = Promise.resolve()
+
+function append($: EngineInterface, rec: Rec): Promise<void> {
+  const next = writing.catch(() => undefined).then(() => save($, rec))
+  writing = next
+  return next
+}
+
+// Escreve ao lado e troca: se algo falhar no meio, o arquivo anterior continua inteiro.
+async function save($: EngineInterface, rec: Rec): Promise<void> {
+  const file = `${await folder($)}/${monthKey(rec.t)}/${rec.s}.jsonl`
+  const before = (await $.fs.exists(file)) ? await readAll($, file, (await $.fs.stat(file)).size) : ''
+  const text = `${before}${JSON.stringify(rec)}\n`
+  try {
+    await $.fs.write(`${file}.tmp`, text)
+    await $.fs.rename(`${file}.tmp`, file)
+  } catch {
+    // Claude Code antigo, sem rename (a 2.1.332, por exemplo), ou arquivo preso por um antivírus.
+    await $.fs.write(file, text)
+    await $.fs.write(`${file}.tmp`, '').catch(() => undefined)
+  }
 }
 
 async function openPane($: EngineInterface) {
