@@ -167,7 +167,7 @@ test('parte da conversa: só a semana de limite atual, e nunca em cor de alerta'
   expect(build(recs, at(23, 14), 'a').share).toBe(75)
   expect(build(recs, at(23, 14), 'nova').share).toBe(0)
   expect(build([], at(23, 14), 'a').share).toBe(null)
-  expect(ringsSvg([{ label: 'chat', percent: 95, isNeutral: true }]).source).toContain('class="ok"')
+  expect(ringsSvg([{ label: 'chat', percent: 95, isNeutral: true }]).source).toContain('class="own"')
   expect(ringsSvg([{ label: 'week', percent: 95 }]).source).toContain('class="bad"')
 })
 
