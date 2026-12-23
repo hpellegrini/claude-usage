@@ -2,7 +2,7 @@ export type Ring = { label: string; percent: number | null; isNeutral?: true }
 
 // A imagem não enxerga o tema do app: segue o do sistema.
 const STYLE =
-  "text{font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif}.n{font-weight:600;fill:#1f1e1d}.l{font-size:12px;fill:#87867f}.t{stroke:#1f1e1d;stroke-opacity:.14}.ok{stroke:#3b7ddd}.warn{stroke:#c98a1b}.bad{stroke:#d64545}@media (prefers-color-scheme:dark){.n{fill:#ecebe6}.t{stroke:#fff;stroke-opacity:.18}.ok{stroke:#5a9bf0}.warn{stroke:#e3a03d}.bad{stroke:#ef6a5a}}"
+  "text{font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif}.n{font-weight:600;fill:#1f1e1d}.l{font-size:12px;fill:#87867f}.t{stroke:#1f1e1d;stroke-opacity:.14}.ok{stroke:#3b7ddd}.warn{stroke:#c98a1b}.bad{stroke:#d64545}.own{stroke:#8b57c9}@media (prefers-color-scheme:dark){.n{fill:#ecebe6}.t{stroke:#fff;stroke-opacity:.18}.ok{stroke:#5a9bf0}.warn{stroke:#e3a03d}.bad{stroke:#ef6a5a}.own{stroke:#b48af2}}"
 
 const BIG = { size: 38, r: 16, stroke: 3.5, font: 10, font3: 8.5, gap: 18 }
 // A altura dos botões da linha: menor que isso não encolhe a faixa.
@@ -21,8 +21,8 @@ export function ringsSvg(rings: Ring[], isSmall = false): { source: string; widt
       const x = next
       next += size + 5 + Math.ceil(labelWidth(label)) + gap
       const p = percent === null ? 0 : Math.max(0, Math.min(100, percent))
-      // Uma fatia grande não é alerta, só um limite cheio é.
-      const tone = isNeutral ? 'ok' : p >= 90 ? 'bad' : p >= 70 ? 'warn' : 'ok'
+      // Uma fatia não é limite: cor própria, e nunca a de alerta.
+      const tone = isNeutral ? 'own' : p >= 90 ? 'bad' : p >= 70 ? 'warn' : 'ok'
       const arc =
         p > 0
           ? `<circle class="${tone}" cx="${x + c}" cy="${c}" r="${r}" fill="none" stroke-width="${stroke}" stroke-linecap="${p < 100 ? 'round' : 'butt'}" stroke-dasharray="${((around * p) / 100).toFixed(2)} ${around.toFixed(2)}" transform="rotate(-90 ${x + c} ${c})"/>`
