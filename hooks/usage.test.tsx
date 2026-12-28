@@ -29,6 +29,34 @@ test('depois do reset, sem leitura nova, não inventa porcentagem', () => {
   expect(v.seven).toBe(null)
   expect(v.week.sum.turns).toBe(0)
 })
+test('reset usado no meio da semana: a % recomeça, com a mesma data de renovação', () => {
+  const five = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m).toISOString()
+  const before = [
+    rec(at(22, 12), { p7: 20, r7: reset, p5: 10, r5: five(22, 17), c: 4 }),
+    rec(at(24, 21, 35), { p7: 46, r7: reset, p5: 69, r5: five(25, 2, 30), c: 5 }),
+  ]
+  const after = [
+    rec(at(24, 21, 51), { ms: 1_800_000, p7: 0, r7: reset, p5: 0, r5: five(25, 2, 50) }),
+    rec(at(24, 21, 55), { s: 'b', p7: 46, r7: reset, p5: 69, r5: five(25, 2, 30) }), // leitura velha de conversa parada
+    rec(at(24, 23), { p7: 3, r7: reset, p5: 9, r5: five(25, 2, 50) }),
+  ]
+  const v = build([...before, ...after], at(24, 23, 30), 'a')
+  expect(v.seven?.percent).toBe(3)
+  expect(v.five?.percent).toBe(9)
+  expect(v.week.sum.weekly).toBe(3)
+  expect(v.week.sum.cost).toBe(3)
+  expect(v.last.sum.weekly).toBe(46)
+  expect(v.last.sum.cost).toBe(9)
+  // Na renovação normal seguinte, a semana anterior é a que começou no reset.
+  const next = build([...before, ...after], at(29, 8), 'a')
+  expect(next.seven).toBe(null)
+  expect(next.week.sum.turns).toBe(0)
+  expect(next.last.sum.weekly).toBe(3)
+  // Outro reset na mesma semana.
+  const twice = build([...before, ...after, rec(at(26, 9), { p7: 0, r7: reset, p5: 0, r5: five(26, 14) })], at(26, 10), 'a')
+  expect(twice.seven?.percent).toBe(0)
+  expect(twice.last.sum.weekly).toBe(3)
+})
 test('conversas em paralelo não dobram o tempo; subagente soma só tokens', () => {
   const h = 3_600_000
   const v = build([rec(at(23, 12), { ms: h }), rec(at(23, 12, 30), { ms: h, s: 'b' }), rec(at(23, 12), { a: 'x', ms: h })], at(23, 14), 'a')

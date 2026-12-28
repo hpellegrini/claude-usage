@@ -40,16 +40,54 @@ export const monthKey = (t: number) => {
 }
 const dayStart = (t: number) => new Date(t).setHours(0, 0, 0, 0)
 
+const SAME = 300_000 // folga entre dois horários de renovação iguais
+
+type Restart = { t: number; key: number; five: number }
+const windowKey = (reset: number) => Math.round(reset / 3_600_000)
+
+/** Resets usados no meio da semana: a % cai, mas a data de renovação continua a mesma.
+ *  Uma conversa parada também traz % menor; a diferença é que a leitura dela está
+ *  atrás no limite de 5 h, e a do reset está à frente de todas. */
+export function restarts(recs: Rec[]): Restart[] {
+  const found: Restart[] = []
+  let top = { t: 0, key: 0, p7: 0, five: 0, p5: 0 }
+  for (const r of recs) {
+    const reset = Date.parse(r.r7 ?? '')
+    const five = Date.parse(r.r5 ?? '')
+    if (r.p7 === undefined || r.p5 === undefined || !(reset > r.t) || !(five > 0)) continue
+    const key = windowKey(reset)
+    const isAhead = five > top.five + SAME || (five >= top.five - SAME && r.p5 > top.p5)
+    if (key > top.key) top = { t: r.t, key, p7: r.p7, five, p5: r.p5 }
+    else if (key === top.key && isAhead) {
+      // Um ponto a menos pode ser só arredondamento.
+      const isRestart = r.p7 < top.p7 - 1
+      // A resposta pode ter começado antes do reset: a última leitura de antes fica de fora.
+      if (isRestart) found.push({ t: Math.max(r.t - r.ms, top.t + 1), key, five })
+      top = { t: r.t, key, p7: isRestart ? r.p7 : Math.max(top.p7, r.p7), five, p5: r.p5 }
+    } else if (key === top.key && r.p7 === top.p7) top.t = r.t
+  }
+  return found
+}
+
+/** Sem as leituras de antes do reset que uma conversa parada trouxe depois dele. */
+function current(recs: Rec[], resets: Restart[]): Rec[] {
+  if (resets.length === 0) return recs
+  return recs.map(r => {
+    const isOld = resets.some(x => r.t > x.t && windowKey(Date.parse(r.r7 ?? '')) === x.key && Date.parse(r.r5 ?? '') < x.five - SAME)
+    return isOld ? { ...r, p5: undefined, r5: undefined, p7: undefined, r7: undefined } : r
+  })
+}
+
 /** Quanto o limite semanal subiu em cada leitura. Uma conversa parada pode trazer
  *  leitura velha, por isso só conta o que passa do maior valor já visto na janela. */
-export function weeklySteps(recs: Rec[]): { t: number; up: number }[] {
-  const top = new Map<number, number>()
+export function weeklySteps(recs: Rec[], resets: Restart[] = []): { t: number; up: number }[] {
+  const top = new Map<string, number>()
   const steps: { t: number; up: number }[] = []
   for (const r of recs) {
     if (r.p7 === undefined || !r.r7) continue
     const reset = Date.parse(r.r7)
     if (!(reset > r.t)) continue
-    const key = Math.round(reset / 3_600_000)
+    const key = `${windowKey(reset)}/${resets.filter(x => x.t < r.t).length}`
     const before = top.get(key) ?? 0
     if (r.p7 > before) {
       steps.push({ t: r.t, up: r.p7 - before })
@@ -157,9 +195,14 @@ function context(recs: Rec[], session: string): View['context'] {
 }
 
 export function build(all: Rec[], now: number, session: string): Omit<View, 'window'> {
-  const recs = [...all].sort((a, b) => a.t - b.t)
-  const steps = weeklySteps(recs)
-  const seven = limit(recs, now, r => r.p7, r => r.r7)
+  const sorted = [...all].sort((a, b) => a.t - b.t)
+  const resets = restarts(sorted)
+  const recs = current(sorted, resets)
+  const steps = weeklySteps(recs, resets)
+  // Depois de um reset, só vale o que foi lido dele em diante.
+  const since = resets[resets.length - 1]?.t ?? 0
+  const live = recs.filter(r => r.t > since)
+  const seven = limit(live, now, r => r.p7, r => r.r7)
   let weekFrom = now - WEEK
   if (seven !== null) weekFrom = seven.resetsAt - WEEK
   else {
@@ -167,6 +210,10 @@ export function build(all: Rec[], now: number, session: string): Omit<View, 'win
     const last = recs.reduce((m, r) => Math.max(m, Date.parse(r.r7 ?? '') || 0), 0)
     if (last > 0) weekFrom = last + Math.floor((now - last) / WEEK) * WEEK
   }
+  // Um reset usado no meio da semana começa outra: é dele em diante que a % conta.
+  const starts = [weekFrom - WEEK, weekFrom, ...resets.map(x => x.t).filter(t => t > weekFrom - WEEK)].sort((a, b) => a - b)
+  weekFrom = starts[starts.length - 1] ?? weekFrom
+  const lastFrom = starts[starts.length - 2] ?? weekFrom - WEEK
   const d = new Date(now)
   const end = now + 1
   const week = report(recs, steps, weekFrom, end)
@@ -177,9 +224,9 @@ export function build(all: Rec[], now: number, session: string): Omit<View, 'win
     context: context(recs, session),
     day: report(recs, steps, dayStart(now), end),
     week,
-    last: report(recs, steps, weekFrom - WEEK, weekFrom),
+    last: report(recs, steps, lastFrom, weekFrom),
     month: report(recs, steps, new Date(d.getFullYear(), d.getMonth(), 1).getTime(), end),
-    five: limit(recs, now, r => r.p5, r => r.r5),
+    five: limit(live, now, r => r.p5, r => r.r5),
     seven,
     rebuiltTo: recs.reduce<number | null>((m, r) => (r.h && r.s !== '' ? r.t : m), null),
   }
